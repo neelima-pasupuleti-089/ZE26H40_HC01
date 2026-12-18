@@ -581,6 +581,23 @@ def init_and_seed_db(db_path: str, repo_root: str) -> None:
                     "INSERT OR IGNORE INTO departments(department, typical_complaints) VALUES (?, ?)",
                     [(str(r["department"]), str(r["typical_complaints"])) for _, r in df_d.iterrows()],
                 )
+            else:
+                default_depts = [
+                    ("General Medicine", "fever, weakness, headache, cough, abdominal discomfort"),
+                    ("Paediatrics", "child fever, paediatric wheeze, poor feeding"),
+                    ("Obstetrics & Gynaecology", "pregnancy headache, bleeding, labour, pedal oedema"),
+                    ("General Surgery", "acute abdomen, wound, swelling, hernia"),
+                    ("Orthopaedics", "fracture, joint pain, backache, fall trauma"),
+                    ("ENT", "ear pain, sore throat, vertigo, epistaxis"),
+                    ("Ophthalmology", "red eye, sudden vision loss, ocular trauma"),
+                    ("Dermatology", "rash, itching, urticaria, skin lesion"),
+                    ("Psychiatry", "agitation, anxiety, suicidal ideation, insomnia"),
+                    ("Dental", "toothache, dental abscess, jaw swelling"),
+                    ("Cardiology", "chest pain, palpitations, exertional dyspnoea"),
+                    ("Pulmonology/Chest & TB", "breathlessness, chronic cough, haemoptysis"),
+                    ("Emergency/Casualty", "shock, hypoxia, chest ischaemia, eclampsia, sepsis, trauma"),
+                ]
+                conn.executemany("INSERT OR IGNORE INTO departments(department, typical_complaints) VALUES (?, ?)", default_depts)
 
         if conn.execute("SELECT COUNT(*) FROM red_flag_codes").fetchone()[0] == 0:
             rf_csv = os.path.join(data_dir, "red_flag_codes.csv")
@@ -601,10 +618,66 @@ def init_and_seed_db(db_path: str, repo_root: str) -> None:
     sync_excel_database(db_path, excel_path)
 
 
+def _seed_builtin_demo_queue(conn: sqlite3.Connection) -> None:
+    """Seed realistic OPD visits when external competition CSVs are absent (e.g. fresh GitHub clone)."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("UPDATE hospital_doctors SET allotted_patients = 0")
+    demo_rows = [
+        (125, "DEMO-V125", "PAT-2010", 62, "M", None, "brought by family", 178, 102, 112, 37.1, 93, "chest heaviness on exertion", "CAD; HTN", "aspirin 75", "2", "Cardiology", "RF_CHEST_PAIN_CARDIAC", "COMPLETED", None, "Dr. A. Verma (Desk 1)", 0),
+        (126, "DEMO-V126", "PAT-2011", 28, "F", "Y", "walk-in", 162, 108, 100, 37.0, 98, "pregnancy headache and blurred vision", "gestational HTN", "labetalol 100", "2", "Emergency/Casualty", "RF_ECLAMPSIA_SIGNS", "COMPLETED", None, "Dr. S. Rao (Desk 2)", 0),
+        (127, "DEMO-V127", "PAT-2012", 41, "M", None, "walk-in", 124, 78, 82, 38.1, 98, "seasonal fever and body ache", "", "paracetamol", "4", "General Medicine", "", "COMPLETED", None, "Dr. A. Verma (Desk 1)", 0),
+        (128, "DEMO-V128", "PAT-2013", 55, "M", None, "brought by family", 136, 86, 118, 37.2, 89, "acute shortness of breath and wheeze", "COPD", "salbutamol", "2", "Pulmonology/Chest & TB", "RF_RESP_DISTRESS", "COMPLETED", None, "Dr. S. Rao (Desk 2)", 0),
+        (131, "DEMO-V131", "PAT-1001", 64, "M", None, "brought by family", 148, 92, 106, 37.0, 96, "pet mein halka gas aur ghabrahat lag rahi hai", "CAD; T2DM; HTN", "aspirin 75; metformin 500", "2", "Emergency/Casualty", "RF_CHEST_PAIN_CARDIAC", "SERVING", 1, "Dr. A. Verma (Desk 1)", 4),
+        (132, "DEMO-V132", "PAT-1002", 27, "F", "Y", "walk-in", 144, 94, 96, 37.1, 98, "halka sar dard aur aankhon ke aage dhundhla", "pregnancy HTN", "labetalol 100", "2", "Obstetrics & Gynaecology", "RF_ECLAMPSIA_SIGNS", "SERVING", 2, "Dr. S. Rao (Desk 2)", 6),
+        (133, "DEMO-V133", "PAT-1003", 5, "M", None, "brought by family", None, None, 134, 39.2, 93, "high fever and fast breathing since morning", "febrile seizure", "paracetamol", "2", "Paediatrics", "RF_CHILD_DANGER_SIGNS", "WAITING", None, "", 8),
+        (134, "DEMO-V134", "PAT-1004", 58, "M", None, "ambulance-referred", 138, 88, 126, 37.3, 83, "severe breathlessness unable to lie flat", "COPD", "tiotropium inhaler", "1", "Emergency/Casualty", "RF_RESP_DISTRESS", "WAITING", None, "", 3),
+        (135, "DEMO-V135", "PAT-1005", 61, "F", None, "walk-in", 164, 96, 86, 36.9, 98, "mild dizziness and headache", "HTN; old TIA", "amlodipine 5mg", "3", "General Medicine", "", "WAITING", None, "", 32),
+        (136, "DEMO-V136", "PAT-2006", 24, "M", None, "walk-in", 0, 0, 88, 99.8, 98, "right forearm pain after fall", "", "", "3", "Orthopaedics", "", "WAITING", None, "", 14),
+    ]
+    for tok, vid, pid, age, sex, preg, mode, sbp, dbp, hr, tc, spo2, cc, cond, meds, lvl, dept, rfs, st, slot, desk_doc, wait_m in demo_rows:
+        allotted = _pick_dept_doctor(conn, dept)
+        conn.execute("UPDATE hospital_doctors SET allotted_patients = allotted_patients + 1 WHERE name = ?", (allotted.split(" (")[0],))
+        if slot in (1, 2):
+            conn.execute("UPDATE hospital_doctors SET allotted_patients = allotted_patients + 1 WHERE doctor_id = ?", (f"DOC-0{slot}",))
+        conn.execute(
+            """INSERT OR IGNORE INTO patients_intake
+               (visit_id, patient_id, arrival_ts, age_years, age_months, sex, pregnant, arrival_mode,
+                bp_systolic, bp_diastolic, pulse_bpm, temp_c, spo2_pct, chief_complaint, known_conditions, current_medications, created_at)
+               VALUES (?, ?, '2026-09-01T09:05:00', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (vid, pid, age, sex, preg, mode, sbp, dbp, hr, tc, spo2, cc, cond, meds, now_str),
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO triage_assessments
+               (visit_id, patient_id, triage_level, department, allotted_doctor, red_flags, confidence, decision_source,
+                level_reasons_json, cleaned_vitals_json, vital_anomalies_json, silent_risk_alert, past_history_used, assessed_at)
+               VALUES (?, ?, ?, ?, ?, ?, 0.88, 'Standalone Clinical Pipeline', ?, ?, '[]', 0, 1, ?)""",
+            (vid, pid, lvl, dept, allotted, rfs, json.dumps([f"Level {lvl} routed to {dept} ({allotted})."]),
+             json.dumps({"sbp": sbp, "dbp": dbp, "hr": hr, "temp_c": tc, "spo2_pct": spo2}), now_str),
+        )
+        recheck = 1 if (lvl == "3" and wait_m >= 30 and st == "WAITING") else 0
+        comfort = 1 if (age >= 70 or age < 2 or preg == "Y") else 0
+        rf_list = [x for x in rfs.split(";") if x]
+        conn.execute(
+            """INSERT OR IGNORE INTO opd_queue
+               (token_no, visit_id, patient_id, triage_level, department, allotted_doctor, desk_doctor, status, doctor_slot,
+                wait_min, comfort_priority, recheck_due, red_flags_json, enqueued_at, served_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (tok, vid, pid, lvl, dept, allotted, desk_doc, st, slot, wait_m, comfort, recheck, json.dumps(rf_list), now_str, now_str if st == "SERVING" else None),
+        )
+        if st == "WAITING":
+            if recheck:
+                conn.execute("INSERT INTO clinical_alerts (token_no, visit_id, severity, message, acknowledged, created_at) VALUES (?, ?, 'WARN', ?, 0, ?)",
+                             (tok, vid, f"Token #{tok} (Level 3) waited {wait_m}m — vitals re-check due", now_str))
+            elif lvl in ("1", "2"):
+                conn.execute("INSERT INTO clinical_alerts (token_no, visit_id, severity, message, acknowledged, created_at) VALUES (?, ?, 'CRITICAL', ?, 0, ?)",
+                             (tok, vid, f"AMBULANCE SIREN · Token #{tok} (Level {lvl}) · {dept} · {allotted}", now_str))
+
+
 def seed_queue_from_files(conn: sqlite3.Connection, data_dir: str, sub_path: str) -> None:
     arr_csv = os.path.join(data_dir, "arrival_log.csv")
     test_csv = os.path.join(data_dir, "intake_test.csv")
     if not (os.path.exists(arr_csv) and os.path.exists(test_csv) and os.path.exists(sub_path)):
+        _seed_builtin_demo_queue(conn)
         return
 
     arr = pd.read_csv(arr_csv)
